@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from io import IOBase
 from typing import Callable, Collection, Iterator, Optional, TypeVar, cast
 
-from pylabrobot.events import emit_event
-from pylabrobot.io.capture import CaptureReader, Command, capturer, get_capture_or_validation_active
+from pylabrobot.io._events import TransportCommand, emit_frame, record_operation, timed_call
+from pylabrobot.io.capture import CaptureReader, capturer, get_capture_or_validation_active
 from pylabrobot.io.errors import ValidationError
 from pylabrobot.io.validation_utils import LOG_LEVEL_IO, align_sequences
 
@@ -89,7 +89,7 @@ def find_serial_ports(
 
 
 @dataclass
-class SerialCommand(Command):
+class SerialCommand(TransportCommand):
   data: str
 
   def __init__(self, device_id: str, action: str, data: str, module: str = "serial"):
@@ -398,7 +398,10 @@ class Serial(IOBase):
     if self._executor is None or self._ser is None:
       raise RuntimeError(f"Call setup() first for device '{self.human_readable_device_name}'.")
 
-    written = await loop.run_in_executor(self._executor, self._use, lambda ser: ser.write(data))
+    emit_frame("io.dispatch", "serial", "write", self.human_readable_device_name, self.port, data)
+    written, observed_at_us = await loop.run_in_executor(
+      self._executor, timed_call, self._use, lambda ser: ser.write(data)
+    )
     if written != len(data):
       raise OSError(
         f"Incomplete serial write to '{self.human_readable_device_name}': "
@@ -407,12 +410,14 @@ class Serial(IOBase):
 
     logger.log(LOG_LEVEL_IO, "[%s] write %s", self._port, data)
     capturer.record(SerialCommand(device_id=self.port, action="write", data=_recorded(data)))
-    emit_event(
+    emit_frame(
       "io.write",
-      transport="serial",
-      device=self.human_readable_device_name,
-      device_id=self.port,
-      data=data.decode("utf-8", errors="backslashreplace"),
+      "serial",
+      "write",
+      self.human_readable_device_name,
+      self.port,
+      data,
+      observed_at_us=observed_at_us,
     )
 
   async def read(self, num_bytes: int = 1) -> bytes:
@@ -422,17 +427,21 @@ class Serial(IOBase):
     if self._executor is None or self._ser is None:
       raise RuntimeError(f"Call setup() first for device '{self.human_readable_device_name}'.")
 
-    data = await loop.run_in_executor(self._executor, self._use, lambda ser: ser.read(num_bytes))
+    data, observed_at_us = await loop.run_in_executor(
+      self._executor, timed_call, self._use, lambda ser: ser.read(num_bytes)
+    )
 
     if len(data) != 0:
       logger.log(LOG_LEVEL_IO, "[%s] read %s", self._port, data)
       capturer.record(SerialCommand(device_id=self.port, action="read", data=_recorded(data)))
-      emit_event(
+      emit_frame(
         "io.read",
-        transport="serial",
-        device=self.human_readable_device_name,
-        device_id=self.port,
-        data=data.decode("utf-8", errors="backslashreplace"),
+        "serial",
+        "read",
+        self.human_readable_device_name,
+        self.port,
+        data,
+        observed_at_us=observed_at_us,
       )
 
     return cast(bytes, data)
@@ -444,17 +453,21 @@ class Serial(IOBase):
     if self._executor is None or self._ser is None:
       raise RuntimeError(f"Call setup() first for device '{self.human_readable_device_name}'.")
 
-    data = await loop.run_in_executor(self._executor, self._use, lambda ser: ser.readline())
+    data, observed_at_us = await loop.run_in_executor(
+      self._executor, timed_call, self._use, lambda ser: ser.readline()
+    )
 
     if len(data) != 0:
       logger.log(LOG_LEVEL_IO, "[%s] readline %s", self._port, data)
       capturer.record(SerialCommand(device_id=self.port, action="readline", data=_recorded(data)))
-      emit_event(
+      emit_frame(
         "io.read",
-        transport="serial",
-        device=self.human_readable_device_name,
-        device_id=self.port,
-        data=data.decode("utf-8", errors="backslashreplace"),
+        "serial",
+        "readline",
+        self.human_readable_device_name,
+        self.port,
+        data,
+        observed_at_us=observed_at_us,
       )
 
     return cast(bytes, data)
@@ -470,7 +483,7 @@ class Serial(IOBase):
       self._executor, self._use, lambda ser: ser.send_break(duration=duration)
     )
     logger.log(LOG_LEVEL_IO, "[%s] send_break %s", self._port, duration)
-    capturer.record(SerialCommand(device_id=self.port, action="send_break", data=str(duration)))
+    record_operation(SerialCommand(device_id=self.port, action="send_break", data=str(duration)))
 
   async def reset_input_buffer(self):
     loop = asyncio.get_running_loop()
@@ -478,7 +491,7 @@ class Serial(IOBase):
       raise RuntimeError(f"Call setup() first for device '{self.human_readable_device_name}'.")
     await loop.run_in_executor(self._executor, self._use, lambda ser: ser.reset_input_buffer())
     logger.log(LOG_LEVEL_IO, "[%s] reset_input_buffer", self._port)
-    capturer.record(SerialCommand(device_id=self.port, action="reset_input_buffer", data=""))
+    record_operation(SerialCommand(device_id=self.port, action="reset_input_buffer", data=""))
 
   async def reset_output_buffer(self):
     loop = asyncio.get_running_loop()
@@ -486,14 +499,14 @@ class Serial(IOBase):
       raise RuntimeError(f"Call setup() first for device '{self.human_readable_device_name}'.")
     await loop.run_in_executor(self._executor, self._use, lambda ser: ser.reset_output_buffer())
     logger.log(LOG_LEVEL_IO, "[%s] reset_output_buffer", self._port)
-    capturer.record(SerialCommand(device_id=self.port, action="reset_output_buffer", data=""))
+    record_operation(SerialCommand(device_id=self.port, action="reset_output_buffer", data=""))
 
   @property
   def dtr(self) -> bool:
     """Get the DTR (Data Terminal Ready) status."""
     assert self._ser is not None and self._port is not None, "forgot to call setup?"
     value = self._ser.dtr
-    capturer.record(SerialCommand(device_id=self._port, action="get_dtr", data=str(value)))
+    record_operation(SerialCommand(device_id=self._port, action="get_dtr", data=str(value)))
     return value  # type: ignore # ?
 
   @dtr.setter
@@ -501,7 +514,7 @@ class Serial(IOBase):
     """Set the DTR (Data Terminal Ready) status."""
     assert self._ser is not None and self._port is not None, "forgot to call setup?"
     logger.log(LOG_LEVEL_IO, "[%s] set DTR %s", self._port, value)
-    capturer.record(SerialCommand(device_id=self._port, action="set_dtr", data=str(value)))
+    record_operation(SerialCommand(device_id=self._port, action="set_dtr", data=str(value)))
 
     def set_dtr(ser: "serial.Serial") -> None:
       """Set DTR, which pyserial applies to an open port at once."""
@@ -514,7 +527,7 @@ class Serial(IOBase):
     """Get the RTS (Request To Send) status."""
     assert self._ser is not None and self._port is not None, "forgot to call setup?"
     value = self._ser.rts
-    capturer.record(SerialCommand(device_id=self._port, action="get_rts", data=str(value)))
+    record_operation(SerialCommand(device_id=self._port, action="get_rts", data=str(value)))
     return value  # type: ignore # ?
 
   @rts.setter
@@ -522,7 +535,7 @@ class Serial(IOBase):
     """Set the RTS (Request To Send) status."""
     assert self._ser is not None and self._port is not None, "forgot to call setup?"
     logger.log(LOG_LEVEL_IO, "[%s] set RTS %s", self._port, value)
-    capturer.record(SerialCommand(device_id=self._port, action="set_rts", data=str(value)))
+    record_operation(SerialCommand(device_id=self._port, action="set_rts", data=str(value)))
 
     def set_rts(ser: "serial.Serial") -> None:
       """Set RTS, which pyserial applies to an open port at once."""

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any, List, Optional, Union
 from unittest import mock
 
-from pylabrobot.events import EventBus, use_event_bus
+from pylabrobot.events import EventBus, PLREvent, use_event_bus
 from pylabrobot.io import capture as capture_module
 from pylabrobot.io import ftdi as ftdi_module
 from pylabrobot.io.capture import CaptureReader, capturer
@@ -134,6 +134,20 @@ class FTDICancellationTests(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(await io.read(4), b"ABCD")
     # The second read waited for the one in flight rather than issuing another.
     self.assertEqual(device.reads, 1)
+
+  async def test_buffered_chunks_keep_the_original_read_time(self) -> None:
+    """Both slices of a buffered read were received on the same worker call."""
+    device = _BlockingDevice(to_read=b"ABCD")
+    transport = self._ftdi(device)
+    bus = EventBus()
+    events: list[PLREvent] = []
+    bus.subscribe(events.append)
+    with mock.patch.object(device, "read", return_value=b"ABCD") as read, use_event_bus(bus):
+      self.assertEqual(await transport.read(1), b"A")
+      self.assertEqual(await transport.read(3), b"BCD")
+      read.assert_called_once()
+    self.assertEqual([e.data["payload_hex"] for e in events], ["41", "424344"])
+    self.assertEqual(events[0].data["observed_at_us"], events[1].data["observed_at_us"])
 
   async def test_cancelled_read_is_captured_once(self) -> None:
     device = _BlockingDevice(to_read=b"ABCD", block_s=0.2)
@@ -313,7 +327,7 @@ class FTDIEventTests(unittest.IsolatedAsyncioTestCase):
 
     self.assertEqual(
       [(event.name, event.data["data"]) for event in events],
-      [("io.write", "0102"), ("io.read", "0304")],
+      [("io.dispatch", "0102"), ("io.write", "0102"), ("io.read", "0304")],
     )
 
 

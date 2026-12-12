@@ -1,9 +1,11 @@
 import asyncio
 import logging
 import ssl
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+from pylabrobot.io._events import emit_frame
 from pylabrobot.io.capture import Command, capturer, get_capture_or_validation_active
 from pylabrobot.io.errors import ValidationError
 from pylabrobot.io.io import IOBase
@@ -135,6 +137,9 @@ class Socket(IOBase):
       )
     timeout = self._write_timeout if timeout is None else timeout
     async with self._write_lock:
+      emit_frame(
+        "io.dispatch", "socket", "write", self.human_readable_device_name, self._unique_id, data
+      )
       self._writer.write(data)
       logger.log(LOG_LEVEL_IO, "[%s:%d] write %s", self._host, self._port, data)
       capturer.record(
@@ -154,6 +159,9 @@ class Socket(IOBase):
         if not done:
           raise asyncio.TimeoutError()
         drain_task.result()
+        emit_frame(
+          "io.write", "socket", "write", self.human_readable_device_name, self._unique_id, data
+        )
       except asyncio.TimeoutError as exc:
         logger.error("write timeout: %r", exc)
         raise TimeoutError(f"Timeout while writing to socket after {timeout} seconds") from exc
@@ -186,6 +194,10 @@ class Socket(IOBase):
       except asyncio.TimeoutError as exc:
         logger.error("read timeout: %r", exc)
         raise TimeoutError(f"Timeout while reading from socket after {timeout} seconds") from exc
+      if data:
+        emit_frame(
+          "io.read", "socket", "read", self.human_readable_device_name, self._unique_id, data
+        )
       logger.log(LOG_LEVEL_IO, "[%s:%d] read %s", self._host, self._port, data)
       capturer.record(
         SocketCommand(
@@ -209,6 +221,10 @@ class Socket(IOBase):
       except asyncio.TimeoutError as exc:
         logger.error("readline timeout: %r", exc)
         raise TimeoutError(f"Timeout while reading from socket after {timeout} seconds") from exc
+      if data:
+        emit_frame(
+          "io.read", "socket", "readline", self.human_readable_device_name, self._unique_id, data
+        )
       logger.log(LOG_LEVEL_IO, "[%s:%d] readline %s", self._host, self._port, data)
       capturer.record(
         SocketCommand(
@@ -233,6 +249,10 @@ class Socket(IOBase):
       except asyncio.TimeoutError as exc:
         logger.error("readuntil timeout: %r", exc)
         raise TimeoutError(f"Timeout while reading from socket after {timeout} seconds") from exc
+      if data:
+        emit_frame(
+          "io.read", "socket", "readuntil", self.human_readable_device_name, self._unique_id, data
+        )
       logger.log(LOG_LEVEL_IO, "[%s:%d] readuntil %s", self._host, self._port, data)
       capturer.record(
         SocketCommand(
@@ -279,6 +299,15 @@ class Socket(IOBase):
         data.extend(chunk)
 
       result = bytes(data)
+      if result:
+        emit_frame(
+          "io.read",
+          "socket",
+          "read_exact",
+          self.human_readable_device_name,
+          self._unique_id,
+          result,
+        )
       logger.log(LOG_LEVEL_IO, "[%s:%d] read_exact %s", self._host, self._port, result.hex())
       capturer.record(
         SocketCommand(
@@ -313,10 +342,21 @@ class Socket(IOBase):
         if len(chunk) == 0:
           break
 
+        last_read_us = time.time_ns() // 1000
         logger.debug("read_until_eof: got %d bytes", len(chunk))
         buf.extend(chunk)
 
       line = bytes(buf)
+      if line:
+        emit_frame(
+          "io.read",
+          "socket",
+          "read_until_eof",
+          self.human_readable_device_name,
+          self._unique_id,
+          line,
+          observed_at_us=last_read_us,
+        )
       logger.log(LOG_LEVEL_IO, "[%s:%d] read_until_eof %s", self._host, self._port, line)
       capturer.record(
         SocketCommand(

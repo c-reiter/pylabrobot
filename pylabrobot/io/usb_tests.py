@@ -1,12 +1,16 @@
 """USB transfer boundaries tested without opening a hardware connection."""
 
+import asyncio
 import errno
+import threading
+import time
 import unittest
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from pylabrobot.events import EventBus, PLREvent, event_context, use_event_bus
 from pylabrobot.io import usb as usb_module
 from pylabrobot.io.usb import USB, USBValidator
 
@@ -63,6 +67,66 @@ class USBReadTests(unittest.IsolatedAsyncioTestCase):
   async def asyncTearDown(self) -> None:
     """Release the fixture worker after all reads finish."""
     self.io._shutdown_executors()
+
+  async def test_cancel_during_read_reports_one_completed_frame(self) -> None:
+    """The event belongs to the original caller and carries the last packet time."""
+    started = threading.Event()
+    release = threading.Event()
+    delivered = asyncio.Event()
+    events: list[PLREvent] = []
+    bus = EventBus()
+
+    def receive(event: PLREvent) -> None:
+      events.append(event)
+      delivered.set()
+
+    bus.subscribe(receive)
+
+    def read(size: int, endpoint: int) -> bytes:
+      if started.is_set():
+        return b"b"
+      started.set()
+      self.assertTrue(release.wait(5))
+      return b"a" * size
+
+    clock = Mock(time=time.time)
+    clock.time_ns.side_effect = [123_000, 456_999]
+    with (
+      patch.object(self.io, "_read_packet", side_effect=read),
+      patch.object(usb_module, "time", clock),
+    ):
+      try:
+        with use_event_bus(bus), event_context(owner="first"):
+          pending = asyncio.create_task(self.io.read())
+        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+          await pending
+      finally:
+        release.set()
+      await asyncio.wait_for(delivered.wait(), 2)
+
+    self.assertEqual([e.name for e in events], ["io.read"])
+    self.assertEqual(events[0].context, {"owner": "first"})
+    self.assertEqual(events[0].data["observed_at_us"], 456)
+    self.assertEqual(bytes.fromhex(events[0].data["payload_hex"]), b"a" * 4032 + b"b")
+
+  async def test_cancel_before_worker_starts_leaves_next_reply_pending(self) -> None:
+    """Do not allow queued, cancelled work to consume a frame."""
+    release = threading.Event()
+    worker = self.io.read_executor.submit(release.wait, 5)
+    self.device.read.side_effect = [b"first", b"second"]
+    try:
+      pending = asyncio.create_task(self.io.read())
+      await asyncio.sleep(0)
+      pending.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await pending
+    finally:
+      release.set()
+      await asyncio.wrap_future(worker)
+    self.assertEqual(await self.io.read(), b"first")
+    self.assertEqual(self.device.read.call_count, 1)
 
   async def test_packet_aligned_reply_does_not_consume_next_reply(self) -> None:
     """A 64-byte result from a larger request has already consumed its ZLP."""

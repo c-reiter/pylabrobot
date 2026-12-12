@@ -1,6 +1,21 @@
 from abc import ABC, abstractmethod
+from typing import Optional, Protocol, runtime_checkable
 
 from pylabrobot.serializer import SerializableMixin
+
+
+@runtime_checkable
+class TimestampedRead(Protocol):
+  """An optional receipt a transport can attach to its returned bytes.
+
+  A missing time is unknown. A missing clock label denotes the local host.
+  """
+
+  @property
+  def observed_at_us(self) -> Optional[int]: ...
+
+  @property
+  def observation_clock(self) -> Optional[str]: ...
 
 
 class IOBase(SerializableMixin, ABC):

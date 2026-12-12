@@ -6,8 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
-from pylabrobot.events import emit_event
-from pylabrobot.io.capture import Command, capturer, get_capture_or_validation_active
+from pylabrobot.io._events import (
+  TransportCommand,
+  emit_frame,
+  observe_completion,
+  record_operation,
+  timed_call,
+)
+from pylabrobot.io.capture import capturer, get_capture_or_validation_active
 from pylabrobot.io.errors import ValidationError
 from pylabrobot.io.io import IOBase
 from pylabrobot.io.validation_utils import LOG_LEVEL_IO, align_sequences
@@ -41,12 +47,24 @@ _MAX_CONSECUTIVE_STALLS = 3
 
 
 @dataclass
-class USBCommand(Command):
+class USBCommand(TransportCommand):
   data: str
 
   def __init__(self, device_id: str, action: str, data: str, module: str = "usb"):
     super().__init__(module=module, device_id=device_id, action=action)
     self.data = data
+
+
+class _USBRead(bytes):
+  """A frame with the time of its last successful transfer, including a terminator."""
+
+  observation_clock = None
+  observed_at_us: Optional[int]
+
+  def __new__(cls, data: bytes, observed_at_us: Optional[int] = None) -> "_USBRead":
+    frame = super().__new__(cls, data)
+    frame.observed_at_us = observed_at_us
+    return frame
 
 
 class USB(IOBase):
@@ -154,16 +172,19 @@ class USB(IOBase):
     dev = self.dev
     if self._write_executor is None or dev is None or write_endpoint is None:
       raise RuntimeError(f"Call setup() first for USB device '{self.human_readable_device_name}'.")
-    await loop.run_in_executor(
+    emit_frame(
+      "io.dispatch", "usb", "write", self.human_readable_device_name, self._unique_id, data
+    )
+    _, observed_at_us = await loop.run_in_executor(
       self._write_executor,
-      lambda: dev.write(
-        write_endpoint, data, timeout=int(timeout * 1000)
-      ),  # PyUSB expects timeout in milliseconds
+      timed_call,
+      lambda: dev.write(write_endpoint, data, timeout=int(timeout * 1000)),
     )
     if self.zero_length_packets and len(data) % write_endpoint.wMaxPacketSize == 0:
-      # send a zero-length packet to indicate the end of the transfer
-      await loop.run_in_executor(
+      # The final empty packet belongs to this transfer.
+      _, observed_at_us = await loop.run_in_executor(
         self._write_executor,
+        timed_call,
         lambda: dev.write(write_endpoint, b"", timeout=int(timeout * 1000)),
       )
     logger.log(LOG_LEVEL_IO, "%s write: %s", self._unique_id, data)
@@ -174,12 +195,14 @@ class USB(IOBase):
         data=data.decode("unicode_escape", errors="backslashreplace"),
       )
     )
-    emit_event(
+    emit_frame(
       "io.write",
-      transport="usb",
-      device=self.human_readable_device_name,
-      device_id=self._unique_id,
-      data=data.decode("utf-8", errors="backslashreplace"),
+      "usb",
+      "write",
+      self.human_readable_device_name,
+      self._unique_id,
+      data,
+      observed_at_us=observed_at_us,
     )
 
   def _read_size(self, size: Optional[int], endpoint: Optional[int]) -> int:
@@ -283,18 +306,20 @@ class USB(IOBase):
     if timeout is None:
       timeout = self.read_timeout
 
-    def read_or_timeout() -> bytes:
+    def read_or_timeout() -> _USBRead:
       """Read through the terminating short transfer or the caller's explicit byte limit."""
       timeout_time = time.time() + timeout
       transfer_size = self._read_size(size, endpoint)
 
       while time.time() < timeout_time:
         resp = bytearray()
+        observed_at_us = None
         last_packet: Optional[bytearray] = None
         while True:
           remaining = size - len(resp) if size is not None else transfer_size
           last_packet = self._read_packet(size=remaining, endpoint=endpoint)
           if last_packet is not None:
+            observed_at_us = time.time_ns() // 1000
             resp += last_packet
           # A transfer shorter than requested has consumed the short packet (including a ZLP).
           # Its data length can still be an exact multiple of the endpoint packet size.
@@ -314,25 +339,37 @@ class USB(IOBase):
             data=resp.decode("unicode_escape", errors="backslashreplace"),
           )
         )
-        return bytes(resp)
+        assert observed_at_us is not None
+        return _USBRead(bytes(resp), observed_at_us)
 
       raise TimeoutError(
         f"Timeout while reading from USB device '{self.human_readable_device_name}'."
       )
 
-    loop = asyncio.get_running_loop()
     if self._read_executor is None or self.dev is None:
       raise RuntimeError(f"Call setup() first for USB device '{self.human_readable_device_name}'.")
-    response = await loop.run_in_executor(self._read_executor, read_or_timeout)
-    # Emit on the calling task, not the executor thread, so the operation context survives.
-    emit_event(
-      "io.read",
-      transport="usb",
-      device=self.human_readable_device_name,
-      device_id=self._unique_id,
-      data=response.decode("utf-8", errors="backslashreplace"),
-    )
-    return response
+
+    def publish(frame: _USBRead) -> None:
+      """Emit on the caller loop with the time sampled by the device worker."""
+      emit_frame(
+        "io.read",
+        "usb",
+        "read",
+        self.human_readable_device_name,
+        self._unique_id,
+        frame,
+        observed_at_us=frame.observed_at_us,
+      )
+
+    transfer = self._read_executor.submit(read_or_timeout)
+    try:
+      response = await observe_completion(asyncio.wrap_future(transfer), publish)
+      return response
+    except asyncio.CancelledError:
+      # A queued read must not steal a later caller's response. A transfer that
+      # already started cannot be recalled, so its completion is still observed.
+      transfer.cancel()
+      raise
 
   async def drain(
     self,
@@ -451,7 +488,7 @@ class USB(IOBase):
       ),
     )
 
-    capturer.record(
+    record_operation(
       USBCommand(
         device_id=self._unique_id,
         action="ctrl_transfer_request",
@@ -460,7 +497,7 @@ class USB(IOBase):
         ),
       )
     )
-    capturer.record(
+    record_operation(
       USBCommand(
         device_id=self._unique_id,
         action="ctrl_transfer_response",

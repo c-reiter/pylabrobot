@@ -6,8 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from io import IOBase
 from typing import Any, List, Optional, Tuple, cast
 
-from pylabrobot.events import emit_event
-
 try:
   import pylibftdi.driver
   from pylibftdi import Device, FtdiError
@@ -41,7 +39,14 @@ except ImportError as e:
   HAS_PYUSB = False
   _PYUSB_ERROR = e
 
-from pylabrobot.io.capture import CaptureReader, Command, capturer, get_capture_or_validation_active
+from pylabrobot.io._events import (
+  TransportCommand,
+  emit_frame,
+  observe_completion,
+  record_operation,
+  timed_call,
+)
+from pylabrobot.io.capture import CaptureReader, capturer, get_capture_or_validation_active
 from pylabrobot.io.errors import ValidationError
 from pylabrobot.io.validation_utils import LOG_LEVEL_IO, align_sequences
 
@@ -348,7 +353,7 @@ def _parse_usb_address(address: str) -> Tuple[int, Tuple[int, ...]]:
   return bus, ports
 
 
-class FTDICommand(Command):
+class FTDICommand(TransportCommand):
   data: str
 
   def __init__(self, device_id: str, action: str, data: str, module: str = "ftdi"):
@@ -428,6 +433,7 @@ class FTDI(IOBase):
     self._executor: Optional[ThreadPoolExecutor] = None
     # Bytes off the wire that no read has taken yet, and the read still in flight, if any.
     self._unread = bytearray()
+    self._unread_at_us: Optional[int] = None
     self._pending_read: Optional["asyncio.Future"] = None
     self._detached_kernel_driver: Optional[Tuple[int, int, int]] = None
 
@@ -781,7 +787,7 @@ class FTDI(IOBase):
       raise
     logger.info(f"Successfully opened FTDI device: {self.device_id} ({self.ftdi_library})")
     if self.ftdi_library == "d2xx":
-      capturer.record(FTDICommand(device_id=self.device_id, action="setup", data="d2xx"))
+      record_operation(FTDICommand(device_id=self.device_id, action="setup", data="d2xx"))
 
   def _shutdown_executor(self) -> None:
     if self._executor is not None:
@@ -802,7 +808,7 @@ class FTDI(IOBase):
     else:
       await loop.run_in_executor(self._executor, lambda: setattr(self.dev, "baudrate", baudrate))
     logger.log(LOG_LEVEL_IO, "[%s] set_baudrate %s", self._device_id, baudrate)
-    capturer.record(
+    record_operation(
       FTDICommand(device_id=self.device_id, action="set_baudrate", data=str(baudrate))
     )
 
@@ -813,7 +819,7 @@ class FTDI(IOBase):
     else:
       await loop.run_in_executor(self._executor, lambda: self.dev.ftdi_fn.ftdi_setrts(level))
     logger.log(LOG_LEVEL_IO, "[%s] set_rts %s", self._device_id, level)
-    capturer.record(FTDICommand(device_id=self.device_id, action="set_rts", data=str(level)))
+    record_operation(FTDICommand(device_id=self.device_id, action="set_rts", data=str(level)))
 
   async def set_dtr(self, level: bool):
     loop = asyncio.get_running_loop()
@@ -822,7 +828,7 @@ class FTDI(IOBase):
     else:
       await loop.run_in_executor(self._executor, lambda: self.dev.ftdi_fn.ftdi_setdtr(level))
     logger.log(LOG_LEVEL_IO, "[%s] set_dtr %s", self._device_id, level)
-    capturer.record(FTDICommand(device_id=self.device_id, action="set_dtr", data=str(level)))
+    record_operation(FTDICommand(device_id=self.device_id, action="set_dtr", data=str(level)))
 
   async def usb_reset(self):
     loop = asyncio.get_running_loop()
@@ -832,7 +838,7 @@ class FTDI(IOBase):
       await loop.run_in_executor(self._executor, lambda: self.dev.ftdi_fn.ftdi_usb_reset())
     self._discard_reads()
     logger.log(LOG_LEVEL_IO, "[%s] usb_reset", self._device_id)
-    capturer.record(FTDICommand(device_id=self.device_id, action="usb_reset", data=""))
+    record_operation(FTDICommand(device_id=self.device_id, action="usb_reset", data=""))
 
   async def set_latency_timer(self, latency: int):
     loop = asyncio.get_running_loop()
@@ -845,7 +851,7 @@ class FTDI(IOBase):
         self._executor, lambda: self.dev.ftdi_fn.ftdi_set_latency_timer(latency)
       )
     logger.log(LOG_LEVEL_IO, "[%s] set_latency_timer %s", self._device_id, latency)
-    capturer.record(
+    record_operation(
       FTDICommand(device_id=self.device_id, action="set_latency_timer", data=str(latency))
     )
 
@@ -863,7 +869,7 @@ class FTDI(IOBase):
     logger.log(
       LOG_LEVEL_IO, "[%s] set_line_property %s,%s,%s", self._device_id, bits, stopbits, parity
     )
-    capturer.record(
+    record_operation(
       FTDICommand(
         device_id=self.device_id, action="set_line_property", data=f"{bits},{stopbits},{parity}"
       )
@@ -878,7 +884,7 @@ class FTDI(IOBase):
         self._executor, lambda: self.dev.ftdi_fn.ftdi_setflowctrl(flowctrl)
       )
     logger.log(LOG_LEVEL_IO, "[%s] set_flowctrl %s", self._device_id, flowctrl)
-    capturer.record(
+    record_operation(
       FTDICommand(device_id=self.device_id, action="set_flowctrl", data=str(flowctrl))
     )
 
@@ -892,7 +898,7 @@ class FTDI(IOBase):
       )
     self._discard_reads()
     logger.log(LOG_LEVEL_IO, "[%s] usb_purge_rx_buffer", self._device_id)
-    capturer.record(FTDICommand(device_id=self.device_id, action="usb_purge_rx_buffer", data=""))
+    record_operation(FTDICommand(device_id=self.device_id, action="usb_purge_rx_buffer", data=""))
 
   async def usb_purge_tx_buffer(self):
     loop = asyncio.get_running_loop()
@@ -903,7 +909,7 @@ class FTDI(IOBase):
         self._executor, lambda: self.dev.ftdi_fn.ftdi_usb_purge_tx_buffer()
       )
     logger.log(LOG_LEVEL_IO, "[%s] usb_purge_tx_buffer", self._device_id)
-    capturer.record(FTDICommand(device_id=self.device_id, action="usb_purge_tx_buffer", data=""))
+    record_operation(FTDICommand(device_id=self.device_id, action="usb_purge_tx_buffer", data=""))
 
   async def poll_modem_status(self) -> int:
     loop = asyncio.get_running_loop()
@@ -916,7 +922,7 @@ class FTDI(IOBase):
       )
       value = stat.value
     logger.log(LOG_LEVEL_IO, "[%s] poll_modem_status %s", self._device_id, value)
-    capturer.record(
+    record_operation(
       FTDICommand(device_id=self.device_id, action="poll_modem_status", data=str(value))
     )
     return value
@@ -972,15 +978,17 @@ class FTDI(IOBase):
   def _discard_reads(self) -> None:
     """Drop read data buffered here and in flight, once the caller has declared it stale."""
     self._unread.clear()
+    self._unread_at_us = None
     self._pending_read = None
 
-  def _keep(self, chunk) -> None:
+  def _keep(self, chunk, observed_at_us: int) -> None:
     """Add what came off the wire to the buffer that read() serves from.
 
     pylibftdi returns str, decoded with latin-1, when the device was opened in text mode. setup()
     opens it in byte mode, but latin-1 round-trips every byte value, so encoding back gives
     exactly what was on the wire either way.
     """
+    self._unread_at_us = observed_at_us
     self._unread.extend(chunk if isinstance(chunk, bytes) else chunk.encode("latin-1"))
 
   def _buffer_read(self, future: "asyncio.Future") -> None:
@@ -990,27 +998,36 @@ class FTDI(IOBase):
     self._pending_read = None
     if future.cancelled() or future.exception() is not None:
       return
-    self._keep(future.result())
+    self._keep(*future.result())
 
   async def write(self, data: bytes) -> int:
     """Write data to the device. Returns the number of bytes written."""
     logger.log(LOG_LEVEL_IO, "[%s] write %s", self._device_id, data)
+    emit_frame(
+      "io.dispatch", "ftdi", "write", self.human_readable_device_name, self.device_id, data
+    )
     capturer.record(FTDICommand(device_id=self.device_id, action="write", data=data.hex()))
     loop = asyncio.get_running_loop()
     # shield: a call handed to the worker cannot be recalled, so cancelling the caller would
     # otherwise leave the device holding a partial command, or none, with no way to tell which.
     write = self._d2xx.write if self.ftdi_library == "d2xx" else self.dev.write
-    bytes_written = cast(
-      int, await asyncio.shield(loop.run_in_executor(self._executor, write, data))
-    )
-    emit_event(
-      "io.write",
-      transport="ftdi",
-      device=self.human_readable_device_name,
-      device_id=self.device_id,
-      data=data.hex(),
-    )
-    return bytes_written
+
+    def publish(result: Tuple[int, int]) -> None:
+      """A partial write completes only the prefix accepted by the adapter."""
+      written, observed_at_us = result
+      emit_frame(
+        "io.write",
+        "ftdi",
+        "write",
+        self.human_readable_device_name,
+        self.device_id,
+        data[:written],
+        observed_at_us=observed_at_us,
+      )
+
+    pending = loop.run_in_executor(self._executor, timed_call, write, data)
+    bytes_written, _ = await observe_completion(pending, publish)
+    return cast(int, bytes_written)
 
   async def read(self, num_bytes: int = 1) -> bytes:
     if not self._unread:
@@ -1018,29 +1035,31 @@ class FTDI(IOBase):
       if pending is None or pending.done():
         loop = asyncio.get_running_loop()
         read = self._d2xx.read if self.ftdi_library == "d2xx" else self.dev.read
-        pending = loop.run_in_executor(self._executor, read, num_bytes)
+        pending = loop.run_in_executor(self._executor, timed_call, read, num_bytes)
         self._pending_read = pending
       try:
         # shield: the worker keeps going after the caller is gone, so its bytes are held for the
         # next read instead of being dropped part-way through a response.
-        chunk = await asyncio.shield(pending)
+        chunk, observed_at_us = await asyncio.shield(pending)
       except asyncio.CancelledError:
         pending.add_done_callback(self._buffer_read)
         raise
       if pending is self._pending_read:
         self._pending_read = None
-        self._keep(chunk)
+        self._keep(chunk, observed_at_us)
     data = bytes(self._unread[:num_bytes])
     del self._unread[:num_bytes]
     if len(data) != 0:
       logger.log(LOG_LEVEL_IO, "[%s] read %s", self._device_id, data)
       capturer.record(FTDICommand(device_id=self.device_id, action="read", data=data.hex()))
-      emit_event(
+      emit_frame(
         "io.read",
-        transport="ftdi",
-        device=self.human_readable_device_name,
-        device_id=self.device_id,
-        data=data.hex(),
+        "ftdi",
+        "read",
+        self.human_readable_device_name,
+        self.device_id,
+        data,
+        observed_at_us=self._unread_at_us,
       )
     return data
 

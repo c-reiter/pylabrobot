@@ -23,6 +23,7 @@ refused once validation is active::
 
 import asyncio
 import base64
+import contextvars
 import json
 import logging
 import urllib.error
@@ -33,6 +34,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from pylabrobot.io._events import emit_metadata
 from pylabrobot.io.capture import (
   CaptureReader,
   Command,
@@ -219,10 +221,13 @@ class HTTP:
       headers["Content-Type"] = "application/json"
 
     request = urllib.request.Request(url, headers=headers, data=body, method=method)
+    emit_metadata("http", "io.dispatch", method)
     try:
       with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        emit_metadata("http", "io.response_headers", method, status=response.status)
         return response.status, response.read().decode("utf-8")
     except urllib.error.HTTPError as error:
+      emit_metadata("http", "io.response_headers", method, status=error.code)
       return error.code, error.read().decode("utf-8", errors="replace")
 
   async def request(
@@ -252,6 +257,7 @@ class HTTP:
       loop = asyncio.get_running_loop()
       status, body_text = await loop.run_in_executor(
         self._executor,
+        contextvars.copy_context().run,
         partial(self._make_request, normalized_method, path, data),
       )
 
@@ -302,11 +308,13 @@ class HTTP:
       url, data=body, headers={**self.headers, **headers}, method=method
     )
     opener = urllib.request.build_opener(_RedirectHandler(allow_redirects))
+    emit_metadata("http", "io.dispatch", method)
     try:
       response = opener.open(request, timeout=self.timeout)
     except urllib.error.HTTPError as error:
       response = error
     with response:
+      emit_metadata("http", "io.response_headers", method, status=response.code)
       return HTTPResponse(
         status=response.code,
         body=response.read(),
@@ -336,6 +344,7 @@ class HTTP:
       loop = asyncio.get_running_loop()
       response = await loop.run_in_executor(
         self._executor,
+        contextvars.copy_context().run,
         partial(self._make_raw_request, method, path, body, headers or {}, allow_redirects),
       )
       if capturer.capture_active:

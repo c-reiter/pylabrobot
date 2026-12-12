@@ -21,8 +21,9 @@ import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
+from pylabrobot.events import emit_event
 from pylabrobot.hamilton.protocol.text.framing import read_id
-from pylabrobot.io.io import IOBase
+from pylabrobot.io.io import IOBase, TimestampedRead
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,20 @@ def _set_exception_unless_done(fut: "asyncio.Future", error: BaseException) -> N
     fut.set_exception(error)
 
 
+def _set_result_unless_done(fut: "asyncio.Future", reply: str) -> None:
+  """The caller may cancel between matching the reply and resolving the future."""
+  if not fut.done():
+    fut.set_result(reply)
+
+
+@dataclass(frozen=True)
+class _Receipt:
+  """Timestamp of a matched reply. An unclocked transport leaves both values unknown."""
+
+  observed_at_us: Optional[int]
+  clock: Optional[str]
+
+
 @dataclass
 class HamiltonTask:
   """A command that has been sent, awaiting a response."""
@@ -46,6 +61,7 @@ class HamiltonTask:
   fut: asyncio.Future
   cmd: str
   timeout_time: float
+  receipt: Optional[_Receipt] = None
 
 
 class ReplyRouter:
@@ -143,7 +159,7 @@ class ReplyRouter:
       waiting, self._waiting_tasks = self._waiting_tasks, []
     for task in waiting:
       task.loop.call_soon_threadsafe(
-        task.fut.set_exception, RuntimeError("Stopping the reply router.")
+        _set_exception_unless_done, task.fut, RuntimeError("Stopping the reply router.")
       )
 
   def next_id(self) -> int:
@@ -176,6 +192,12 @@ class ReplyRouter:
     Returns:
       The reply, or None when `wait` is False.
     """
+    identity = {
+      "id": id_,
+      "module": cmd[: self.module_id_length],
+      "command": cmd[self.module_id_length : self.module_id_length + 2],
+    }
+    emit_event("hamilton.request", **identity)
     if not wait:
       await self.io.write(cmd.encode(), timeout=write_timeout)
       return None
@@ -198,7 +220,18 @@ class ReplyRouter:
         if task in self._waiting_tasks:
           self._waiting_tasks.remove(task)
       raise
-    return await fut
+    try:
+      return await fut
+    finally:
+      # The waiting coroutine owns the command context. The reader may have
+      # matched a different caller's reply immediately after this one.
+      if task.receipt is not None and not fut.cancelled():
+        emit_event(
+          "hamilton.reply",
+          **identity,
+          observed_at_us=task.receipt.observed_at_us,
+          clock=task.receipt.clock,
+        )
 
   async def send_raw(
     self,
@@ -270,16 +303,18 @@ class ReplyRouter:
     for task in timed_out:
       logger.warning("Timeout while waiting for response to command %s.", task.cmd)
       task.loop.call_soon_threadsafe(
-        task.fut.set_exception,
+        _set_exception_unless_done,
+        task.fut,
         TimeoutError(f"Timeout while waiting for response to command {task.cmd}."),
       )
     return waiting
 
-  def _handle_reply(self, resp: str) -> None:
+  def _handle_reply(self, resp: str, frame: Optional[TimestampedRead] = None) -> None:
     """Hand one line from the machine to the command waiting for it, or discard it.
 
     Args:
       resp: The line as read, without its terminator.
+      frame: Optional receipt metadata from the transport.
     """
     if resp == "":
       return
@@ -317,12 +352,17 @@ class ReplyRouter:
       logger.warning("nothing was waiting for this reply, and it was dropped: %s", resp)
       return
 
+    matched.receipt = (
+      _Receipt(frame.observed_at_us, frame.observation_clock)
+      if frame is not None
+      else _Receipt(None, None)
+    )
     try:
       self._raise_for_error(resp)
     except Exception as e:
-      matched.loop.call_soon_threadsafe(matched.fut.set_exception, e)
+      matched.loop.call_soon_threadsafe(_set_exception_unless_done, matched.fut, e)
     else:
-      matched.loop.call_soon_threadsafe(matched.fut.set_result, resp)
+      matched.loop.call_soon_threadsafe(_set_result_unless_done, matched.fut, resp)
 
   def _handle_data(self, data: bytes) -> None:
     """Drop an undecodable line without ending the reader that times out pending commands."""
@@ -331,7 +371,7 @@ class ReplyRouter:
     except UnicodeDecodeError as e:
       logger.warning("Could not decode a line from the machine: %r (%s)", data, e)
       return
-    self._handle_reply(resp)
+    self._handle_reply(resp, data if isinstance(data, TimestampedRead) else None)
 
   def _fail_waiting(self, error: BaseException) -> None:
     """Fail every waiting command with `error`, and take it off the list."""

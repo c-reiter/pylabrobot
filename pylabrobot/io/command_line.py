@@ -6,6 +6,7 @@ import shutil
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Sequence
 
+from pylabrobot.io._events import emit_metadata
 from pylabrobot.io.capture import Command, capturer, get_capture_or_validation_active
 from pylabrobot.io.errors import ValidationError
 from pylabrobot.io.validation_utils import LOG_LEVEL_IO
@@ -147,6 +148,7 @@ class CommandLineTransport(SerializableMixin):
 
     command_arguments = list(arguments)
     async with self._run_lock:
+      emit_metadata("command_line", "io.dispatch", "run")
       process = await asyncio.create_subprocess_exec(
         self.executable,
         *command_arguments,
@@ -170,6 +172,7 @@ class CommandLineTransport(SerializableMixin):
     returncode = process.returncode
     if returncode is None:
       raise RuntimeError("command completed without an exit code")
+    emit_metadata("command_line", "io.returned", "run", returncode=returncode)
     result = CommandLineResult(
       returncode=returncode,
       stdout=stdout.decode("utf-8", errors="replace"),

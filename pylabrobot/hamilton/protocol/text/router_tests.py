@@ -5,6 +5,7 @@ import time
 import unittest
 from typing import Callable, List, Optional, Union
 
+from pylabrobot.events import EventBus, PLREvent, event_context, use_event_bus
 from pylabrobot.hamilton.protocol.text.framing import read_id
 from pylabrobot.hamilton.protocol.text.router import ReplyRouter
 
@@ -447,3 +448,81 @@ class TestNextId(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class _Frame(bytes):
+  observation_clock = "test_clock"
+  observed_at_us: int
+
+  def __new__(cls, payload: bytes, stamp: int) -> "_Frame":
+    frame = super().__new__(cls, payload)
+    frame.observed_at_us = stamp
+    return frame
+
+
+class TestReplyEvents(unittest.IsolatedAsyncioTestCase):
+  """Matched replies are observed by the original sending coroutine on both readers."""
+
+  async def test_reverse_order_and_firmware_error_keep_the_senders_context(self) -> None:
+    for on_loop in (False, True):
+      with self.subTest(read_on_owner_loop=on_loop):
+        transport = LoopBoundTransport() if on_loop else FakeTransport()
+        r = router(transport, read_on_owner_loop=on_loop)
+        events: List[PLREvent] = []
+        bus = EventBus()
+        bus.subscribe(events.append)
+
+        async def send(command: str, number: int) -> Optional[str]:
+          with event_context(sender=number):
+            return await r.send(command, id_=number)
+
+        r.start()
+        try:
+          with use_event_bus(bus):
+            first = asyncio.create_task(send("C0RTid0001", 1))
+            second = asyncio.create_task(send("C0RWid0002", 2))
+            await asyncio.sleep(0)
+            self.assertEqual(len(transport.written), 2)
+            transport.replies.put_nowait(_Frame(b"C0RWid0002er99", 111))
+            transport.replies.put_nowait(_Frame(b"C0RTid0001", 222))
+            self.assertEqual(await asyncio.wait_for(first, 2), "C0RTid0001")
+            with self.assertRaisesRegex(RuntimeError, "er99"):
+              await asyncio.wait_for(second, 2)
+        finally:
+          r.stop()
+        replies = [e for e in events if e.name == "hamilton.reply"]
+        self.assertEqual(
+          sorted(
+            (
+              e.context["sender"],
+              e.data["id"],
+              e.data["command"],
+              e.data["observed_at_us"],
+              e.data["clock"],
+            )
+            for e in replies
+          ),
+          [(1, 1, "RT", 222, "test_clock"), (2, 2, "RW", 111, "test_clock")],
+        )
+
+  async def test_no_receipt_is_invented_for_an_untimed_or_failed_command(self) -> None:
+    transport = LoopBoundTransport()
+    r = router(transport, read_on_owner_loop=True)
+    events: List[PLREvent] = []
+    bus = EventBus()
+    bus.subscribe(events.append)
+    r.start()
+    try:
+      with use_event_bus(bus):
+        transport.replies.put_nowait(b"C0RTid0001")
+        await asyncio.wait_for(r.send("C0RTid0001", id_=1), 2)
+        await r.send("C0RWid0002", id_=2, wait=False)
+        transport.replies.put_nowait(ConnectionError("gone"))
+        with self.assertRaises(ConnectionError):
+          await asyncio.wait_for(r.send("C0RTid0003", id_=3), 2)
+    finally:
+      r.stop()
+    replies = [e for e in events if e.name == "hamilton.reply"]
+    self.assertEqual([e.data["id"] for e in replies], [1])
+    self.assertIsNone(replies[0].data["observed_at_us"])
+    self.assertIsNone(replies[0].data["clock"])

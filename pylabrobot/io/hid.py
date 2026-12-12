@@ -3,7 +3,8 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, cast
 
-from pylabrobot.io.capture import CaptureReader, Command, capturer, get_capture_or_validation_active
+from pylabrobot.io._events import TransportCommand, emit_frame, record_operation, timed_call
+from pylabrobot.io.capture import CaptureReader, capturer, get_capture_or_validation_active
 from pylabrobot.io.errors import ValidationError
 from pylabrobot.io.io import IOBase
 from pylabrobot.io.validation_utils import LOG_LEVEL_IO, align_sequences
@@ -21,7 +22,7 @@ except ImportError as e:
 logger = logging.getLogger(__name__)
 
 
-class HIDCommand(Command):
+class HIDCommand(TransportCommand):
   data: str
 
   def __init__(self, device_id: str, action: str, data: str):
@@ -127,7 +128,7 @@ class HID(IOBase):
       raise
 
     logger.log(LOG_LEVEL_IO, "Opened HID device %s", self._unique_id)
-    capturer.record(HIDCommand(device_id=self._unique_id, action="open", data=""))
+    record_operation(HIDCommand(device_id=self._unique_id, action="open", data=""))
 
   def _shutdown_executor(self) -> None:
     if self._executor is not None:
@@ -141,7 +142,7 @@ class HID(IOBase):
       await loop.run_in_executor(self._executor, self.device.close)
       self.device = None
     logger.log(LOG_LEVEL_IO, "Closing HID device %s", self._unique_id)
-    capturer.record(HIDCommand(device_id=self._unique_id, action="close", data=""))
+    record_operation(HIDCommand(device_id=self._unique_id, action="close", data=""))
     self._shutdown_executor()
 
   async def write(self, data: bytes, report_id: bytes = b"\x00"):
@@ -177,11 +178,23 @@ class HID(IOBase):
 
     if self._executor is None:
       raise RuntimeError("Call setup() first.")
-    r = await loop.run_in_executor(self._executor, _write)
+    emit_frame(
+      "io.dispatch", "hid", "write", self.human_readable_device_name, self._unique_id, write_data
+    )
+    r, observed_at_us = await loop.run_in_executor(self._executor, timed_call, _write)
     logger.log(
       LOG_LEVEL_IO, "[%s] write %s (report_id: %s)", self._unique_id, data, report_id.hex()
     )
     capturer.record(HIDCommand(device_id=self._unique_id, action="write", data=write_data.hex()))
+    emit_frame(
+      "io.write",
+      "hid",
+      "write",
+      self.human_readable_device_name,
+      self._unique_id,
+      write_data[:r],
+      observed_at_us=observed_at_us,
+    )
     return r
 
   async def send_feature_report(self, data: bytes, report_id: bytes = b"\x00") -> int:
@@ -202,12 +215,31 @@ class HID(IOBase):
         raise RuntimeError(f"Call setup() first for device '{self.human_readable_device_name}'.")
       return int(self.device.send_feature_report(report))
 
-    written = await asyncio.get_running_loop().run_in_executor(self._executor, send)
+    emit_frame(
+      "io.dispatch",
+      "hid",
+      "send_feature_report",
+      self.human_readable_device_name,
+      self._unique_id,
+      report,
+    )
+    written, observed_at_us = await asyncio.get_running_loop().run_in_executor(
+      self._executor, timed_call, send
+    )
     if written != len(report):
       raise OSError(f"Short HID feature report write: {written} of {len(report)} bytes")
     logger.log(LOG_LEVEL_IO, "[%s] feature report %s", self._unique_id, report.hex())
     capturer.record(
       HIDCommand(device_id=self._unique_id, action="send_feature_report", data=report.hex())
+    )
+    emit_frame(
+      "io.write",
+      "hid",
+      "send_feature_report",
+      self.human_readable_device_name,
+      self._unique_id,
+      report,
+      observed_at_us=observed_at_us,
     )
     return written
 
@@ -226,10 +258,19 @@ class HID(IOBase):
 
     if self._executor is None:
       raise RuntimeError("Call setup() first.")
-    r = await loop.run_in_executor(self._executor, _read)
+    r, observed_at_us = await loop.run_in_executor(self._executor, timed_call, _read)
     if len(r) > 0:
       logger.log(LOG_LEVEL_IO, "[%s] read %s", self._unique_id, r)
       capturer.record(HIDCommand(device_id=self._unique_id, action="read", data=r.hex()))
+      emit_frame(
+        "io.read",
+        "hid",
+        "read",
+        self.human_readable_device_name,
+        self._unique_id,
+        r,
+        observed_at_us=observed_at_us,
+      )
     return cast(bytes, r)
 
   def serialize(self):
